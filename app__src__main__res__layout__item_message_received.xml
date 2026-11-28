@@ -21,7 +21,7 @@
             android:id="@+id/tvMsgSender"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#2DD4BF"
+            android:textColor="#1ED47F"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -31,7 +31,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:textColor="#F1F5F9"
+            android:textColor="#F1F8F4"
             android:textSize="14sp" />
 
         <TextView
@@ -40,7 +40,7 @@
             android:layout_height="wrap_content"
             android:layout_gravity="end"
             android:layout_marginTop="3dp"
-            android:textColor="#94A3B8"
+            android:textColor="#8FB3A1"
             android:textSize="10sp" />
     </LinearLayout>
 </LinearLayout>
