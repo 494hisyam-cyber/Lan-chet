@@ -284,6 +284,7 @@ class MainActivity : AppCompatActivity() {
         ChatEngine.startListening()
         refreshLocalIp()
         refreshAll()
+        Info.autoCheckUpdate(this)
     }
 
     override fun onPause() {

@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Kunci rilis dibaca dari environment (diisi dari GitHub Secrets).
+// Kalau tidak ada, build lokal memakai kunci debug.
+val releaseKeystorePath: String? = System.getenv("LANCHAT_KS_PATH")
+
 android {
     namespace = "com.example.lanchat"
     compileSdk = 34
@@ -11,13 +15,29 @@ android {
         applicationId = "com.example.lanchat"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "4.0"
+        versionCode = 5
+        versionName = "5.0"
+    }
+
+    signingConfigs {
+        if (releaseKeystorePath != null) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("LANCHAT_KS_PASS")
+                keyAlias = System.getenv("LANCHAT_KEY_ALIAS")
+                keyPassword = System.getenv("LANCHAT_KEY_PASS")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (releaseKeystorePath != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
