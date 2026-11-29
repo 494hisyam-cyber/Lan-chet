@@ -1,0 +1,65 @@
+name: Buat kunci tanda tangan (sekali saja)
+
+# Jalankan manual sekali dari tab Actions. Kunci dibuat di GitHub dan langsung disimpan
+# sebagai secret. Kunci dan password tidak pernah ditampilkan di log.
+# Syarat: secret GH_PAT berisi token dengan izin "Secrets: Read and write" untuk repo ini.
+
+on:
+  workflow_dispatch:
+    inputs:
+      paksa_buat_ulang:
+        description: "Buat kunci baru walaupun sudah ada (akan merusak pembaruan yang sudah terpasang!)"
+        required: false
+        default: "tidak"
+        type: choice
+        options:
+          - "tidak"
+          - "ya"
+
+permissions:
+  contents: read
+
+jobs:
+  buat-kunci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cek apakah kunci sudah ada
+        id: cek
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "Secret GH_PAT belum diisi. Buat dulu token di GitHub, lalu simpan sebagai secret GH_PAT."
+            exit 1
+          fi
+          if gh secret list | grep -q '^LANCHAT_KEYSTORE_B64'; then
+            echo "ada=ya" >> "$GITHUB_OUTPUT"
+          else
+            echo "ada=tidak" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Hentikan jika kunci sudah ada
+        if: steps.cek.outputs.ada == 'ya' && inputs.paksa_buat_ulang != 'ya'
+        run: |
+          echo "Kunci sudah ada. Tidak dibuat ulang agar pembaruan yang terpasang tetap bisa dipasang."
+          echo "Kalau memang mau membuat kunci baru, jalankan lagi dan pilih paksa_buat_ulang = ya."
+          exit 1
+
+      - name: Buat keystore dan simpan sebagai secret
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          KS="$RUNNER_TEMP/lanchat-release.jks"
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -v -keystore "$KS" -storepass "$PASS" -keypass "$PASS" \
+            -alias lanchat -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=LAN Chat, O=LAN Chat, C=ID"
+          base64 -w0 "$KS" | gh secret set LANCHAT_KEYSTORE_B64
+          printf '%s' "$PASS" | gh secret set LANCHAT_KS_PASS
+          printf '%s' "$PASS" | gh secret set LANCHAT_KEY_PASS
+          printf '%s' "lanchat" | gh secret set LANCHAT_KEY_ALIAS
+          rm -f "$KS"
+          echo "Kunci tanda tangan sudah disimpan sebagai secret. Isi tidak ditampilkan di sini."
