@@ -45,10 +45,13 @@ jobs:
           gradle-version: "8.7"
 
       - name: Siapkan kunci rilis dari secret
-        if: ${{ secrets.LANCHAT_KEYSTORE_B64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.LANCHAT_KEYSTORE_B64 }}
         run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "Kunci belum ada, build memakai kunci debug"
+            exit 0
+          fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "LANCHAT_KS_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
