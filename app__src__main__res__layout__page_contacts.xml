@@ -56,7 +56,7 @@
         android:paddingStart="18dp"
         android:paddingEnd="18dp"
         android:paddingBottom="8dp"
-        android:text="Alamat IP yang tersimpan. &quot;Online&quot; berarti HP itu sedang menjadi Host. Ketuk untuk bergabung."
+        android:text="Alamat IP yang tersimpan. &quot;Online&quot; berarti aplikasi LAN Chat sedang terbuka di HP itu. Ketuk untuk mulai chat."
         android:textColor="#8FB3A1"
         android:textSize="12sp" />
 

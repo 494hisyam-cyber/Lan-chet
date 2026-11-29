@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.text.Editable
@@ -36,10 +38,10 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
 // Pesan kontrol (tidak ditampilkan sebagai chat)
@@ -60,8 +62,17 @@ data class ChatMessage(
     val sender: String,
     val text: String,
     val time: String,
-    val isMine: Boolean
+    val isMine: Boolean,
+    var pending: Boolean = false
 )
+
+private class Dialed(val conn: Conn, val peerName: String, val reader: BufferedReader)
+
+private fun closeQuietly(s: Socket) {
+    try { s.close() } catch (e: Exception) { }
+}
+
+private fun nowHm(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
 class ChatAdapter(private val items: MutableList<ChatMessage>) :
     RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -92,7 +103,7 @@ class ChatAdapter(private val items: MutableList<ChatMessage>) :
         val msg = items[position]
         if (holder is SentHolder) {
             holder.tvText.text = msg.text
-            holder.tvTime.text = msg.time
+            holder.tvTime.text = if (msg.pending) "Menunggu • ${msg.time}" else msg.time
         } else if (holder is ReceivedHolder) {
             holder.tvSender.text = msg.sender
             holder.tvText.text = msg.text
@@ -185,6 +196,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pageSettings: View
     private var currentPage = PAGE_LIST
 
+    // Chat yang sedang terbuka di layar (null bila tidak sedang di halaman chat)
+    private var openIp: String? = null
+
     // Navigasi bawah
     private lateinit var navChat: View
     private lateinit var navContacts: View
@@ -198,13 +212,11 @@ class MainActivity : AppCompatActivity() {
 
     // Halaman daftar chat
     private lateinit var tvLocalIp: TextView
+    private lateinit var tvListenState: TextView
     private lateinit var etSearch: EditText
-    private lateinit var rowRoom: View
-    private lateinit var tvRoomTitle: TextView
-    private lateinit var tvRoomPreview: TextView
-    private lateinit var tvRoomTime: TextView
-    private lateinit var tvRoomBadge: TextView
+    private lateinit var rvChats: RecyclerView
     private lateinit var tvListEmpty: TextView
+    private lateinit var convAdapter: ConversationsAdapter
 
     // Halaman chat
     private lateinit var tvChatTitle: TextView
@@ -222,36 +234,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvProfileName: TextView
     private lateinit var tvProfileSub: TextView
 
-    private val messages = mutableListOf<ChatMessage>()
-    private lateinit var adapter: ChatAdapter
+    // Semua chat pribadi, kunci = IP teman. Hanya diubah dari UI thread.
+    private val convs = LinkedHashMap<String, Conversation>()
 
-    // Status room
-    private var roomActive = false
-    private var roomTitle = ""
-    private var statusBadge = "Offline"
-    private var statusDetail = "Belum terhubung"
-    private var lastPreview = ""
-    private var lastTime = ""
-    private var unread = 0
+    private val handler = Handler(Looper.getMainLooper())
+    private val retryJobs = HashMap<String, Runnable>()
+    private val retryDelayMs = 5000L
 
-    private class Conn(val socket: Socket, val writer: PrintWriter)
-
-    // Host: banyak teman bisa gabung. Join: hanya 1 koneksi (ke host).
-    private val conns = CopyOnWriteArrayList<Conn>()
-
+    // Penerima chat: aktif otomatis selama aplikasi terbuka
     @Volatile
     private var serverSocket: ServerSocket? = null
 
     @Volatile
-    private var isHost = false
+    private var listening = false
 
-    // Nama yang dipakai di thread jaringan (diisi dari UI thread)
     @Volatile
-    private var localName = "Saya"
+    private var listenError: String? = null
 
-    // Penanda generasi koneksi: thread lama tidak boleh mengubah UI koneksi baru
     @Volatile
-    private var connectionId = 0
+    private var listenerGen = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -261,15 +262,17 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
 
-        adapter = ChatAdapter(messages)
         rvMessages.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
-        rvMessages.adapter = adapter
+        rvMessages.adapter = ChatAdapter(mutableListOf())
+
+        convAdapter = ConversationsAdapter { openChat(it.ip) }
+        rvChats.layoutManager = LinearLayoutManager(this)
+        rvChats.adapter = convAdapter
 
         contactsAdapter = ContactsAdapter { onContactClicked(it) }
         rvContacts.layoutManager = LinearLayoutManager(this)
         rvContacts.adapter = contactsAdapter
 
-        localName = currentName()
         buildSettings()
         setupClicks()
 
@@ -284,10 +287,13 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        startListening()
         refreshLocalIp()
         refreshProfile()
-        refreshRoomRow()
+        refreshChats()
         showPage(PAGE_LIST)
+
+        if (Prefs.getUsername(this).isBlank()) askName(null)
     }
 
     private fun bindViews() {
@@ -307,12 +313,9 @@ class MainActivity : AppCompatActivity() {
         navSettingsText = findViewById(R.id.navSettingsText)
 
         tvLocalIp = findViewById(R.id.tvLocalIp)
+        tvListenState = findViewById(R.id.tvListenState)
         etSearch = findViewById(R.id.etSearch)
-        rowRoom = findViewById(R.id.rowRoom)
-        tvRoomTitle = findViewById(R.id.tvRoomTitle)
-        tvRoomPreview = findViewById(R.id.tvRoomPreview)
-        tvRoomTime = findViewById(R.id.tvRoomTime)
-        tvRoomBadge = findViewById(R.id.tvRoomBadge)
+        rvChats = findViewById(R.id.rvChats)
         tvListEmpty = findViewById(R.id.tvListEmpty)
 
         tvChatTitle = findViewById(R.id.tvChatTitle)
@@ -334,24 +337,25 @@ class MainActivity : AppCompatActivity() {
         navSettings.setOnClickListener { showPage(PAGE_SETTINGS) }
 
         // Daftar chat
-        findViewById<View>(R.id.btnAddRoom).setOnClickListener { v ->
+        findViewById<View>(R.id.btnAddRoom).setOnClickListener { showJoinDialog() }
+        findViewById<View>(R.id.btnListMenu).setOnClickListener { v ->
             val menu = PopupMenu(this, v)
-            menu.menu.add(0, 1, 0, "Buat Room (Host)")
-            menu.menu.add(0, 2, 1, "Gabung Room")
+            menu.menu.add(0, 1, 0, "Mulai chat baru")
+            menu.menu.add(0, 2, 1, "Hapus semua riwayat chat")
             menu.setOnMenuItemClickListener {
                 when (it.itemId) {
-                    1 -> ensureName { hostRoom() }
-                    2 -> showJoinDialog()
+                    1 -> showJoinDialog()
+                    2 -> clearAllHistory()
                 }
                 true
             }
             menu.show()
         }
-        findViewById<View>(R.id.btnListMenu).setOnClickListener { v -> showRoomMenu(v) }
-        findViewById<View>(R.id.btnChatMenu).setOnClickListener { v -> showRoomMenu(v) }
-        findViewById<View>(R.id.btnChatBack).setOnClickListener { showPage(PAGE_LIST) }
-
         findViewById<View>(R.id.cardIp).setOnClickListener {
+            if (!listening || serverSocket == null) {
+                startListening()
+                toast("Mencoba menyiapkan penerimaan chat...")
+            }
             val ip = getLocalIpAddress()
             if (ip == null) {
                 toast("IP belum terdeteksi. Aktifkan Wi-Fi atau hotspot.")
@@ -361,22 +365,21 @@ class MainActivity : AppCompatActivity() {
                 toast("IP $ip disalin")
             }
         }
-        rowRoom.setOnClickListener { showPage(PAGE_CHAT) }
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                refreshRoomRow()
+                refreshChats()
             }
         })
 
-        // Chat
+        // Chat pribadi
+        findViewById<View>(R.id.btnChatBack).setOnClickListener { showPage(PAGE_LIST) }
+        findViewById<View>(R.id.btnChatMenu).setOnClickListener { v -> showChatMenu(v) }
         findViewById<View>(R.id.btnSend).setOnClickListener {
             val msg = etMessage.text.toString().trim()
-            if (msg.isNotEmpty()) {
-                if (sendMessage(msg)) etMessage.setText("")
-            }
+            if (msg.isNotEmpty() && sendMessage(msg)) etMessage.setText("")
         }
 
         // Kontak
@@ -390,6 +393,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- Navigasi ----------
     private fun showPage(p: Int) {
         currentPage = p
+        if (p != PAGE_CHAT) openIp = null
         pageList.visibility = if (p == PAGE_LIST) View.VISIBLE else View.GONE
         pageChat.visibility = if (p == PAGE_CHAT) View.VISIBLE else View.GONE
         pageContacts.visibility = if (p == PAGE_CONTACTS) View.VISIBLE else View.GONE
@@ -397,10 +401,9 @@ class MainActivity : AppCompatActivity() {
 
         if (p != PAGE_CHAT) hideKeyboard()
         when (p) {
-            PAGE_LIST -> refreshLocalIp()
-            PAGE_CHAT -> {
-                unread = 0
-                if (messages.isNotEmpty()) rvMessages.scrollToPosition(messages.size - 1)
+            PAGE_LIST -> {
+                refreshLocalIp()
+                refreshChats()
             }
             PAGE_CONTACTS -> {
                 refreshContacts()
@@ -411,7 +414,6 @@ class MainActivity : AppCompatActivity() {
                 refreshProfile()
             }
         }
-        refreshRoomRow()
         updateNav()
     }
 
@@ -435,28 +437,16 @@ class MainActivity : AppCompatActivity() {
         imm.hideSoftInputFromWindow(pageChat.windowToken, 0)
     }
 
-    private fun showRoomMenu(anchor: View) {
-        val menu = PopupMenu(this, anchor)
-        menu.menu.add(0, 1, 0, "Putuskan koneksi")
-        menu.menu.add(0, 2, 1, "Hapus riwayat chat")
-        menu.setOnMenuItemClickListener {
-            when (it.itemId) {
-                1 -> disconnectRoom()
-                2 -> {
-                    clearMessages()
-                    toast("Riwayat chat dihapus")
-                }
-            }
-            true
-        }
-        menu.show()
-    }
-
-    // ---------- Tampilan status ----------
+    // ---------- Tampilan daftar & status ----------
     private fun refreshLocalIp() {
         val localIp = getLocalIpAddress() ?: "Tidak terdeteksi (aktifkan Wi-Fi/Hotspot)"
         tvLocalIp.text = "IP HP ini: $localIp • Port $port"
         tvProfileSub.text = "IP HP ini: $localIp • ketuk untuk ubah nama"
+        tvListenState.text = when {
+            serverSocket != null -> "Siap menerima chat. Teman tinggal Gabung ke IP ini. Ketuk untuk menyalin."
+            listenError != null -> "Tidak bisa menerima chat: $listenError. Ketuk untuk mencoba lagi."
+            else -> "Menyiapkan penerimaan chat..."
+        }
     }
 
     private fun refreshProfile() {
@@ -465,56 +455,48 @@ class MainActivity : AppCompatActivity() {
         tvProfileAvatar.text = if (name.isBlank()) "?" else name.trim().take(1).uppercase(Locale.ROOT)
     }
 
-    private fun refreshRoomRow() {
+    /** Daftar chat: satu baris per teman yang punya riwayat atau sedang tersambung. */
+    private fun refreshChats() {
         val q = etSearch.text.toString().trim().lowercase(Locale.ROOT)
-        val matches = q.isEmpty() ||
-            roomTitle.lowercase(Locale.ROOT).contains(q) ||
-            lastPreview.lowercase(Locale.ROOT).contains(q)
-        rowRoom.visibility = if (roomActive && matches) View.VISIBLE else View.GONE
-        tvListEmpty.visibility = if (roomActive) View.GONE else View.VISIBLE
+        val list = convs.values
+            .filter { it.messages.isNotEmpty() || it.conn != null || it.connecting }
+            .filter {
+                q.isEmpty() ||
+                    it.name.lowercase(Locale.ROOT).contains(q) ||
+                    it.ip.contains(q) ||
+                    it.lastPreview.lowercase(Locale.ROOT).contains(q)
+            }
+            .sortedByDescending { it.lastActive }
+        convAdapter.submit(list)
+        tvListEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+        rvChats.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
+    }
 
-        tvRoomTitle.text = roomTitle
-        tvRoomPreview.text = if (lastPreview.isNotEmpty()) lastPreview else statusDetail
-        tvRoomTime.text = lastTime
-        if (unread > 0) {
-            tvRoomBadge.text = if (unread > 99) "99+" else unread.toString()
-            tvRoomBadge.visibility = View.VISIBLE
-        } else {
-            tvRoomBadge.visibility = View.INVISIBLE
+    private fun refreshChatHeader(c: Conversation) {
+        if (openIp != c.ip) return
+        tvChatTitle.text = c.name.ifBlank { c.ip }
+        val (text, color) = when {
+            c.connecting -> "Menghubungkan..." to "#E9C46A"
+            c.conn != null -> "Online • ${c.ip}" to COLOR_ACTIVE
+            c.outbox.isNotEmpty() -> "Teman belum online • pesan akan terkirim otomatis" to "#E9C46A"
+            else -> "Offline • ketuk ⋮ lalu Sambung ulang" to "#F28B82"
         }
-
-        tvChatTitle.text = if (roomTitle.isEmpty()) "Room" else roomTitle
-        tvChatStatus.text = statusDetail
-        val color = when (statusBadge) {
-            "Online" -> COLOR_ACTIVE
-            "Menunggu", "Menghubungkan" -> "#E9C46A"
-            else -> "#F28B82"
-        }
+        tvChatStatus.text = text
         tvChatStatus.setTextColor(Color.parseColor(color))
-    }
-
-    private fun updateStatus(badge: String, detail: String) {
-        statusBadge = badge
-        statusDetail = detail
-        refreshRoomRow()
-    }
-
-    private fun clearMessages() {
-        messages.clear()
-        adapter.notifyDataSetChanged()
-        unread = 0
-        lastPreview = ""
-        lastTime = ""
-        refreshRoomRow()
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    // ---------- Alur Host / Join ----------
+    private fun dead(): Boolean = isFinishing || isDestroyed
+
+    // ---------- Nama ----------
     private fun currentName(): String =
         Prefs.getUsername(this).replace("|", "").replace(Regex("\\s+"), " ").trim().ifEmpty { "Saya" }
+
+    private fun savedName(ip: String): String =
+        Prefs.getHosts(this).firstOrNull { it.ip == ip }?.name ?: ""
 
     private fun ensureName(then: () -> Unit) {
         if (Prefs.getUsername(this).isBlank()) askName(then) else then()
@@ -538,7 +520,6 @@ class MainActivity : AppCompatActivity() {
                     toast("Nama tidak boleh kosong")
                 } else {
                     Prefs.setUsername(this, n)
-                    localName = n
                     refreshProfile()
                     then?.invoke()
                 }
@@ -547,48 +528,389 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun hostRoom() {
-        refreshLocalIp()
-        startHostServer()
-        showPage(PAGE_CHAT)
-    }
-
-    private fun joinRoom(ip: String) {
-        Prefs.setLastIp(this, ip)
-        connectToHost(ip)
-        showPage(PAGE_CHAT)
-    }
-
+    // ---------- Mulai chat ----------
     private fun showJoinDialog() {
         val input = EditText(this).apply {
-            hint = "IP Host, cth: 10.83.2.185"
+            hint = "IP teman, cth: 10.83.2.185"
             setText(Prefs.getLastIp(this@MainActivity))
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             setPadding(dp(24), dp(16), dp(24), dp(16))
         }
         MaterialAlertDialogBuilder(this)
-            .setTitle("Gabung Room")
-            .setMessage("Masukkan IP HP yang sudah menekan Buat Room (Host).")
+            .setTitle("Mulai chat")
+            .setMessage("Masukkan IP HP teman. Teman tidak perlu menekan apa pun, cukup aplikasi LAN Chat-nya terbuka.")
             .setView(input)
-            .setPositiveButton("Gabung") { _, _ ->
+            .setPositiveButton("Mulai") { _, _ ->
                 val ip = input.text.toString().trim()
-                if (ip.isEmpty()) toast("Masukkan IP Host terlebih dahulu") else ensureName { joinRoom(ip) }
+                if (ip.isEmpty()) toast("Masukkan IP teman terlebih dahulu") else ensureName { startChat(ip) }
             }
             .setNeutralButton("Dari kontak") { _, _ -> showPage(PAGE_CONTACTS) }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    private fun disconnectRoom() {
-        closeConnections()
-        roomActive = false
-        roomTitle = ""
-        statusBadge = "Offline"
-        statusDetail = "Belum terhubung"
-        clearMessages()
-        showPage(PAGE_LIST)
-        toast("Koneksi diputus")
+    /** Buka chat dengan IP ini. Kalau belum tersambung, sambungkan otomatis. */
+    private fun startChat(ip: String) {
+        if (ip == getLocalIpAddress()) {
+            toast("Itu IP HP ini sendiri")
+            return
+        }
+        Prefs.setLastIp(this, ip)
+        val c = convs.getOrPut(ip) { Conversation(ip, savedName(ip)) }
+        openChat(ip)
+        connectNow(c)
+    }
+
+    /** Sambung ke teman (background), lalu kirim pesan yang tertahan. */
+    private fun connectNow(c: Conversation) {
+        if (c.conn != null || c.connecting) return
+        c.connecting = true
+        refreshChatHeader(c)
+        val myName = currentName()
+        thread(start = true) {
+            try {
+                val d = dialPeer(c.ip, myName)
+                runOnUiThread {
+                    if (dead()) {
+                        closeQuietly(d.conn.socket)
+                        return@runOnUiThread
+                    }
+                    if (d.peerName.isNotBlank()) c.name = d.peerName
+                    Prefs.addHost(this, c.ip, d.peerName)
+                    attach(c, d.conn)
+                    addSystem(c, "Terhubung dengan ${c.name}.")
+                }
+                readLoop(c.ip, d.conn, d.reader)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (dead()) return@runOnUiThread
+                    c.connecting = false
+                    // Saat ada pesan tertahan, coba lagi diam-diam; kalau tidak, beri tahu
+                    if (c.outbox.isNotEmpty()) {
+                        scheduleRetry(c)
+                    } else {
+                        addSystem(c, "Tidak bisa terhubung ke ${c.ip}. Pastikan aplikasi LAN Chat terbuka di HP itu dan Wi-Fi-nya sama.")
+                    }
+                    refreshChatHeader(c)
+                    refreshChats()
+                }
+            }
+        }
+    }
+
+    /** Sambungan + jabat tangan. Dipanggil dari background thread, melempar exception bila gagal. */
+    private fun dialPeer(ip: String, myName: String): Dialed {
+        val socket = Socket()
+        try {
+            socket.connect(InetSocketAddress(ip, port), 5000)
+            socket.keepAlive = true
+            val w = PrintWriter(socket.getOutputStream(), true)
+            val r = BufferedReader(InputStreamReader(socket.getInputStream()))
+            socket.soTimeout = 4000
+            w.println("$HELLO|$myName")
+            val reply = try {
+                r.readLine()
+            } catch (e: SocketTimeoutException) {
+                null
+            }
+            if (reply == null || !reply.startsWith(WELCOME)) {
+                throw IllegalStateException("aplikasi di $ip tidak menjawab")
+            }
+            socket.soTimeout = 0
+            return Dialed(Conn(socket, w), reply.substringAfter('|', ""), r)
+        } catch (e: Exception) {
+            closeQuietly(socket)
+            throw e
+        }
+    }
+
+    /** Coba sambung lagi tiap beberapa detik selama aplikasi terbuka, selama masih ada pesan tertahan. */
+    private fun scheduleRetry(c: Conversation) {
+        if (retryJobs.containsKey(c.ip)) return
+        val job = Runnable {
+            retryJobs.remove(c.ip)
+            if (dead()) return@Runnable
+            if (c.outbox.isEmpty()) return@Runnable
+            if (c.conn == null) connectNow(c) else flushOutbox(c)
+        }
+        retryJobs[c.ip] = job
+        handler.postDelayed(job, retryDelayMs)
+    }
+
+    /** Kirim semua pesan tertahan, urut. Pesan yang gagal dikembalikan ke antrean. */
+    private fun flushOutbox(c: Conversation) {
+        val conn = c.conn ?: return
+        if (c.outbox.isEmpty()) return
+        val items = c.outbox.toList()
+        c.outbox.clear()
+        thread(start = true) {
+            val sent = mutableListOf<ChatMessage>()
+            var failed = false
+            for (m in items) {
+                try {
+                    conn.writer.println("${m.sender}|${encode(m.text)}")
+                    if (conn.writer.checkError()) {
+                        failed = true
+                        break
+                    }
+                    sent.add(m)
+                } catch (e: Exception) {
+                    failed = true
+                    break
+                }
+            }
+            runOnUiThread {
+                if (dead()) return@runOnUiThread
+                for (m in sent) m.pending = false
+                if (failed) {
+                    val unsent = items.filter { m -> sent.none { it === m } }
+                    val rest = c.outbox.toList()
+                    c.outbox.clear()
+                    c.outbox.addAll(unsent)
+                    c.outbox.addAll(rest)
+                    dropConn(c, conn, "Terputus dari ${c.name.ifBlank { c.ip }}.")
+                }
+                if (openIp == c.ip) rvMessages.adapter?.notifyDataSetChanged()
+                refreshChats()
+            }
+            if (failed) closeQuietly(conn.socket)
+        }
+    }
+
+    /** Sambungan baru ke sebuah chat. Sambungan lama ke teman yang sama ditutup. Pesan tertahan langsung dikirim. */
+    private fun attach(c: Conversation, conn: Conn) {
+        val old = c.conn
+        c.conn = conn
+        c.connecting = false
+        if (old != null && old !== conn) thread(start = true) { closeQuietly(old.socket) }
+        refreshChatHeader(c)
+        refreshChats()
+        flushOutbox(c)
+    }
+
+    /** Teman yang menyambung ke HP ini: chat-nya dibuat/dilanjutkan otomatis. */
+    private fun handleIncoming(client: Socket) {
+        thread(start = true) {
+            try {
+                client.keepAlive = true
+                val w = PrintWriter(client.getOutputStream(), true)
+                val r = BufferedReader(InputStreamReader(client.getInputStream()))
+                client.soTimeout = 5000
+
+                val first = r.readLine()
+                if (first == null) {
+                    closeQuietly(client)
+                    return@thread
+                }
+                // Cek status dari tab Kontak: jawab tanpa membuat chat
+                if (first.startsWith(PING)) {
+                    w.println("$PONG|${currentName()}")
+                    closeQuietly(client)
+                    return@thread
+                }
+                if (!first.startsWith(HELLO)) {
+                    closeQuietly(client)
+                    return@thread
+                }
+
+                val peerName = first.substringAfter('|', "")
+                w.println("$WELCOME|${currentName()}")
+                client.soTimeout = 0
+
+                val ip = client.inetAddress?.hostAddress
+                if (ip == null) {
+                    closeQuietly(client)
+                    return@thread
+                }
+                val conn = Conn(client, w)
+
+                runOnUiThread {
+                    if (dead()) {
+                        closeQuietly(client)
+                        return@runOnUiThread
+                    }
+                    val c = convs.getOrPut(ip) { Conversation(ip, peerName.ifBlank { savedName(ip) }) }
+                    if (peerName.isNotBlank()) c.name = peerName
+                    Prefs.addHost(this, ip, c.name)
+                    attach(c, conn)
+                    addSystem(c, "${c.name} terhubung.")
+                    if (currentPage == PAGE_LIST) {
+                        openChat(ip)
+                    } else if (openIp != ip) {
+                        toast("${c.name} mengajak chat")
+                    }
+                }
+                readLoop(ip, conn, r)
+            } catch (e: Exception) {
+                closeQuietly(client)
+            }
+        }
+    }
+
+    /** Membaca pesan dari satu teman. Hanya masuk ke chat teman itu. */
+    private fun readLoop(ip: String, conn: Conn, reader: BufferedReader) {
+        try {
+            while (true) {
+                val raw = reader.readLine() ?: break
+                if (raw.startsWith("\u0001")) continue
+
+                val parts = raw.split("|", limit = 2)
+                val sender = if (parts.size == 2 && parts[0].isNotBlank()) parts[0] else "Teman"
+                val content = decode(if (parts.size == 2) parts[1] else raw)
+                runOnUiThread {
+                    if (dead()) return@runOnUiThread
+                    val c = convs[ip] ?: return@runOnUiThread
+                    addMessage(c, sender, content, false)
+                }
+            }
+        } catch (e: Exception) {
+            // koneksi terputus
+        } finally {
+            closeQuietly(conn.socket)
+            runOnUiThread {
+                if (dead()) return@runOnUiThread
+                val c = convs[ip] ?: return@runOnUiThread
+                dropConn(c, conn, "Terputus dari ${c.name.ifBlank { ip }}.")
+            }
+        }
+    }
+
+    private fun dropConn(c: Conversation, conn: Conn, reason: String) {
+        if (c.conn === conn) {
+            c.conn = null
+            addSystem(c, reason)
+        }
+        if (c.outbox.isNotEmpty()) scheduleRetry(c)
+        refreshChatHeader(c)
+        refreshChats()
+    }
+
+    // ---------- Chat terbuka ----------
+    private fun openChat(ip: String) {
+        val c = convs[ip] ?: return
+        c.unread = 0
+        openIp = ip
+        tvChatTitle.text = c.name.ifBlank { c.ip }
+        rvMessages.adapter = ChatAdapter(c.messages)
+        showPage(PAGE_CHAT)
+        refreshChatHeader(c)
+        if (c.messages.isNotEmpty()) rvMessages.scrollToPosition(c.messages.size - 1)
+        refreshChats()
+    }
+
+    private fun showChatMenu(anchor: View) {
+        val ip = openIp ?: return
+        val c = convs[ip] ?: return
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0, "Sambung ulang")
+        menu.menu.add(0, 2, 1, "Putuskan koneksi")
+        menu.menu.add(0, 3, 2, "Hapus riwayat chat ini")
+        menu.menu.add(0, 4, 3, "Salin IP teman")
+        menu.setOnMenuItemClickListener {
+            when (it.itemId) {
+                1 -> if (c.conn == null) connectNow(c) else toast("Sudah terhubung")
+                2 -> disconnect(c)
+                3 -> {
+                    c.messages.clear()
+                    c.lastPreview = ""
+                    c.lastTime = ""
+                    rvMessages.adapter?.notifyDataSetChanged()
+                    refreshChats()
+                    toast("Riwayat chat dihapus")
+                }
+                4 -> {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("IP", ip))
+                    toast("IP $ip disalin")
+                }
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun disconnect(c: Conversation) {
+        val conn = c.conn
+        if (conn == null) {
+            toast("Sudah tidak terhubung")
+            return
+        }
+        c.conn = null
+        addSystem(c, "Kamu memutuskan koneksi.")
+        refreshChatHeader(c)
+        thread(start = true) { closeQuietly(conn.socket) }
+    }
+
+    private fun clearAllHistory() {
+        for (c in convs.values) {
+            c.messages.clear()
+            c.lastPreview = ""
+            c.lastTime = ""
+            c.unread = 0
+        }
+        rvMessages.adapter?.notifyDataSetChanged()
+        refreshChats()
+        toast("Semua riwayat chat dihapus")
+    }
+
+    /** Tutup semua sambungan tanpa pesan. Dipakai juga saat aplikasi ditutup. */
+    private fun dropAllConns() {
+        val live = convs.values.mapNotNull { c ->
+            val conn = c.conn
+            c.conn = null
+            conn
+        }
+        thread(start = true) { live.forEach { closeQuietly(it.socket) } }
+        for (c in convs.values) refreshChatHeader(c)
+        refreshChats()
+    }
+
+    private fun disconnectAll() {
+        dropAllConns()
+        toast("Semua koneksi diputus")
+    }
+
+    private fun sendMessage(text: String): Boolean {
+        val ip = openIp ?: return false
+        val c = convs[ip] ?: return false
+        val myName = currentName()
+        val online = c.conn != null && c.outbox.isEmpty()
+        val m = addMessage(c, myName, text, true, pending = !online)
+        c.outbox.add(m)
+        if (c.conn != null) flushOutbox(c) else connectNow(c)
+        return true
+    }
+
+    private fun addMessage(
+        c: Conversation,
+        sender: String,
+        text: String,
+        isMine: Boolean,
+        pending: Boolean = false
+    ): ChatMessage {
+        val time = nowHm()
+        val m = ChatMessage(sender, text, time, isMine, pending)
+        c.messages.add(m)
+        val preview = if (isMine) "Kamu: $text" else text
+        c.lastPreview = preview.replace("\n", " ")
+        c.lastTime = time
+        c.lastActive = System.currentTimeMillis()
+
+        if (openIp == c.ip) {
+            val idx = c.messages.size - 1
+            rvMessages.adapter?.notifyItemInserted(idx)
+            rvMessages.scrollToPosition(idx)
+        } else if (!isMine && sender != "Sistem") {
+            c.unread++
+        }
+        if (!isMine && sender != "Sistem") alertIncoming()
+        refreshChats()
+        return m
+    }
+
+    private fun addSystem(c: Conversation, text: String) {
+        addMessage(c, "Sistem", text, false)
     }
 
     // ---------- Kontak ----------
@@ -603,9 +925,9 @@ class MainActivity : AppCompatActivity() {
         val title = if (h.name.isNotBlank()) "${h.name} (${h.ip})" else h.ip
         MaterialAlertDialogBuilder(this)
             .setTitle(title)
-            .setItems(arrayOf("Gabung ke room ini", "Ubah nama", "Salin IP", "Hapus kontak")) { _, i ->
+            .setItems(arrayOf("Mulai chat", "Ubah nama", "Salin IP", "Hapus kontak")) { _, i ->
                 when (i) {
-                    0 -> ensureName { joinRoom(h.ip) }
+                    0 -> ensureName { startChat(h.ip) }
                     1 -> showEditContactName(h)
                     2 -> {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -621,7 +943,6 @@ class MainActivity : AppCompatActivity() {
                         }
                         .setNegativeButton("Batal", null)
                         .show()
-                    else -> {}
                 }
             }
             .show()
@@ -639,9 +960,13 @@ class MainActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton("Simpan") { _, _ ->
                 val n = input.text.toString().trim()
-                if (n.isEmpty()) toast("Nama tidak boleh kosong") else {
+                if (n.isEmpty()) {
+                    toast("Nama tidak boleh kosong")
+                } else {
                     Prefs.addHost(this, h.ip, n)
+                    convs[h.ip]?.name = n
                     refreshContacts()
+                    refreshChats()
                 }
             }
             .setNegativeButton("Batal", null)
@@ -658,7 +983,7 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(true)
         }
         val etIp = EditText(this).apply {
-            hint = "IP Host, cth: 10.83.2.185"
+            hint = "IP teman, cth: 10.83.2.185"
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
         }
@@ -681,7 +1006,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** Cek apakah tiap kontak sedang menjadi Host (butuh jawaban asli dari aplikasinya). */
+    /** Cek apakah tiap kontak sedang terbuka aplikasinya (butuh jawaban asli). */
     private fun checkContacts() {
         val hosts = Prefs.getHosts(this)
         for (h in hosts) {
@@ -701,12 +1026,12 @@ class MainActivity : AppCompatActivity() {
                         st = ContactsAdapter.ST_ONLINE
                         name = reply.substringAfter('|', "")
                     }
-                    s.close()
+                    closeQuietly(s)
                 } catch (e: Exception) {
                     // tidak terjangkau
                 }
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (dead()) return@runOnUiThread
                     if (name.isNotBlank() && h.name.isBlank()) {
                         Prefs.addHost(this, h.ip, name)
                         refreshContacts()
@@ -764,13 +1089,10 @@ class MainActivity : AppCompatActivity() {
     private fun showChatSettings() {
         MaterialAlertDialogBuilder(this)
             .setTitle("Chat")
-            .setItems(arrayOf("Hapus riwayat chat", "Putuskan koneksi")) { _, i ->
+            .setItems(arrayOf("Hapus semua riwayat chat", "Putuskan semua koneksi")) { _, i ->
                 when (i) {
-                    0 -> {
-                        clearMessages()
-                        toast("Riwayat chat dihapus")
-                    }
-                    1 -> if (roomActive) disconnectRoom() else toast("Belum terhubung")
+                    0 -> clearAllHistory()
+                    1 -> disconnectAll()
                 }
             }
             .setNegativeButton("Tutup", null)
@@ -804,16 +1126,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- Host ----------
-    private fun startHostServer() {
-        closeConnections()
-        val id = connectionId
-        isHost = true
-        localName = currentName()
-        roomActive = true
-        roomTitle = "Room saya (Host)"
-        clearMessages()
-        updateStatus("Menunggu", "Host aktif di port $port, menunggu teman gabung...")
+    // ---------- Menerima chat (aktif otomatis selama aplikasi terbuka) ----------
+    private fun startListening() {
+        if (listening) return
+        listening = true
+        listenError = null
+        val gen = ++listenerGen
 
         thread(start = true) {
             val server: ServerSocket
@@ -823,183 +1141,43 @@ class MainActivity : AppCompatActivity() {
                     bind(InetSocketAddress(port))
                 }
             } catch (e: Exception) {
-                ui(id) { updateStatus("Gagal", "Host tidak bisa dibuka: ${e.message ?: "error"}") }
+                listening = false
+                listenError = e.message ?: "error"
+                runOnUiThread { if (!dead()) refreshLocalIp() }
                 return@thread
             }
             serverSocket = server
+            runOnUiThread { if (!dead()) refreshLocalIp() }
 
             try {
-                while (id == connectionId) {
+                while (gen == listenerGen) {
                     val client = server.accept()
-                    client.keepAlive = true
-                    val conn = Conn(client, PrintWriter(client.getOutputStream(), true))
-                    val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-                    thread(start = true) { listenToConn(conn, reader, "Teman", id) }
+                    handleIncoming(client)
                 }
             } catch (e: Exception) {
-                ui(id) { updateStatus("Offline", "Host berhenti: ${e.message ?: "error"}") }
+                // server ditutup
+            } finally {
+                if (gen == listenerGen) {
+                    listening = false
+                    serverSocket = null
+                }
             }
         }
     }
 
-    // ---------- Join ----------
-    private fun connectToHost(hostIp: String) {
-        closeConnections()
-        val id = connectionId
-        isHost = false
-        val myName = currentName()
-        localName = myName
-        roomActive = true
-        roomTitle = "Room $hostIp"
-        clearMessages()
-        updateStatus("Menghubungkan", "Menyambungkan ke $hostIp:$port...")
-
+    private fun stopListening() {
+        listenerGen++
+        listening = false
+        val s = serverSocket
+        serverSocket = null
         thread(start = true) {
-            try {
-                val socket = Socket()
-                socket.connect(InetSocketAddress(hostIp, port), 5000)
-                socket.keepAlive = true
-                val conn = Conn(socket, PrintWriter(socket.getOutputStream(), true))
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-
-                // Jabat tangan: tunggu jawaban asli dari aplikasi Host (maks 4 detik)
-                socket.soTimeout = 4000
-                conn.writer.println("$HELLO|$myName")
-                val reply = try {
-                    reader.readLine()
-                } catch (e: java.net.SocketTimeoutException) {
-                    null
-                }
-                if (reply == null || !reply.startsWith(WELCOME)) {
-                    try { socket.close() } catch (e: Exception) { }
-                    ui(id) {
-                        updateStatus(
-                            "Gagal",
-                            "Jaringan terhubung ke $hostIp tapi aplikasi Host tidak menjawab. " +
-                                "Pastikan Host sudah menekan Buat Room (Host), memakai APK terbaru, dan IP-nya benar."
-                        )
-                    }
-                    return@thread
-                }
-                socket.soTimeout = 0
-                val hostName = reply.substringAfter('|', "")
-
-                if (id != connectionId) {
-                    socket.close()
-                    return@thread
-                }
-                conns.add(conn)
-                // Simpan IP Host (beserta namanya) ke Kontak
-                Prefs.addHost(this, hostIp, hostName)
-                Prefs.setLastIp(this, hostIp)
-                ui(id) {
-                    val label = if (hostName.isNotBlank()) "$hostName ($hostIp)" else hostIp
-                    roomTitle = "Room ${hostName.ifBlank { hostIp }}"
-                    updateStatus("Online", "Terhubung ke Host $hostIp:$port")
-                    addMessage("Sistem", "Berhasil masuk ke room $label.", false)
-                }
-                listenToConn(conn, reader, "Host", id)
-            } catch (e: Exception) {
-                ui(id) {
-                    updateStatus("Gagal", "Tidak bisa terhubung: ${e.message ?: "cek IP & Wi-Fi sama"}")
-                }
-            }
+            try { s?.close() } catch (e: Exception) { }
         }
     }
 
-    private fun registerClient(conn: Conn, id: Int, name: String) {
-        conns.add(conn)
-        val ip = conn.socket.inetAddress?.hostAddress ?: "?"
-        val label = if (name.isNotBlank()) "$name ($ip)" else ip
-        ui(id) {
-            updateStatus("Online", "${conns.size} perangkat terhubung")
-            addMessage("Sistem", "$label bergabung ke room.", false)
-        }
-    }
-
-    private fun listenToConn(conn: Conn, reader: BufferedReader, fallbackName: String, id: Int) {
-        // Di sisi Host, teman baru dianggap bergabung setelah mengirim HELLO
-        var registered = !isHost
-        try {
-            while (true) {
-                val raw = reader.readLine() ?: break
-
-                // Cek status dari tab Kontak: jawab tanpa mendaftarkan sebagai teman
-                if (raw.startsWith(PING)) {
-                    conn.writer.println("$PONG|$localName")
-                    continue
-                }
-                if (raw.startsWith(HELLO)) {
-                    conn.writer.println("$WELCOME|$localName")
-                    if (!registered) {
-                        registered = true
-                        registerClient(conn, id, raw.substringAfter('|', ""))
-                    }
-                    continue
-                }
-                if (raw.startsWith(WELCOME)) continue
-                if (!registered) {
-                    // klien versi lama tanpa HELLO
-                    registered = true
-                    registerClient(conn, id, "")
-                }
-                val parts = raw.split("|", limit = 2)
-                val senderName = if (parts.size == 2 && parts[0].isNotBlank()) parts[0] else fallbackName
-                val content = decode(if (parts.size == 2) parts[1] else raw)
-
-                // Host meneruskan pesan ke teman lain (room group chat)
-                if (isHost) broadcast(raw, except = conn)
-
-                ui(id) { addMessage(senderName, content, false) }
-            }
-        } catch (e: Exception) {
-            // koneksi terputus
-        } finally {
-            conns.remove(conn)
-            try { conn.socket.close() } catch (e: Exception) { }
-            // Sambungan sekadar cek status (belum jadi teman) tidak mengubah tampilan
-            if (registered || !isHost) {
-                ui(id) {
-                    if (isHost) {
-                        if (conns.isEmpty()) updateStatus("Menunggu", "Semua teman keluar, menunggu gabung...")
-                        else updateStatus("Online", "${conns.size} perangkat terhubung")
-                    } else {
-                        updateStatus("Offline", "Koneksi terputus")
-                    }
-                }
-            }
-        }
-    }
-
-    // ---------- Kirim ----------
-    private fun sendMessage(message: String): Boolean {
-        if (conns.isEmpty()) {
-            updateStatus("Offline", "Belum terhubung ke perangkat lain!")
-            return false
-        }
-
-        // "|" dipakai sebagai pemisah nama dan pesan
-        val myName = currentName()
-        localName = myName
-        val payload = "$myName|${encode(message)}"
-
-        addMessage(myName, message, true)
-        thread(start = true) { broadcast(payload, except = null) }
-        return true
-    }
-
-    private fun broadcast(line: String, except: Conn?) {
-        for (c in conns) {
-            if (c === except) continue
-            c.writer.println(line)
-            if (c.writer.checkError()) {
-                conns.remove(c)
-                try { c.socket.close() } catch (e: Exception) { }
-            }
-        }
-    }
-
-    // Pesan multi-baris dikirim 1 baris: \n -> "\\n", backslash di-escape
+    // ---------- Pesan ----------
+    // "|" dipakai sebagai pemisah nama dan pesan
+    // Pesan multi-baris dikirim 1 baris: \n -> \\n, backslash di-escape
     private fun encode(t: String): String =
         t.replace("\\", "\\\\").replace("\r", "").replace("\n", "\\n")
 
@@ -1017,45 +1195,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return sb.toString()
-    }
-
-    // ---------- UI helper ----------
-    private fun ui(id: Int, block: () -> Unit) {
-        runOnUiThread {
-            if (id == connectionId && !isFinishing && !isDestroyed) block()
-        }
-    }
-
-    private fun addMessage(sender: String, text: String, isMine: Boolean) {
-        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        messages.add(ChatMessage(sender, text, time, isMine))
-        adapter.notifyItemInserted(messages.size - 1)
-        rvMessages.scrollToPosition(messages.size - 1)
-
-        lastPreview = if (isMine) "Kamu: $text" else if (sender == "Sistem") text else "$sender: $text"
-        lastPreview = lastPreview.replace("\n", " ")
-        lastTime = time
-        if (!isMine && sender != "Sistem") {
-            if (currentPage != PAGE_CHAT) unread++
-            alertIncoming()
-        }
-        refreshRoomRow()
-    }
-
-    private fun closeConnections() {
-        connectionId++
-        val oldConns = conns.toList()
-        conns.clear()
-        val oldServer = serverSocket
-        serverSocket = null
-        // Tutup di thread lain: menutup socket di main thread bisa kena NetworkOnMainThread
-        thread(start = true) {
-            for (c in oldConns) {
-                try { c.writer.close() } catch (e: Exception) { }
-                try { c.socket.close() } catch (e: Exception) { }
-            }
-            try { oldServer?.close() } catch (e: Exception) { }
-        }
     }
 
     // Utamakan interface Wi-Fi / hotspot (wlan, ap, swlan), bukan data seluler
@@ -1081,11 +1220,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        startListening()
         refreshLocalIp()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        closeConnections()
+        for (job in retryJobs.values) handler.removeCallbacks(job)
+        retryJobs.clear()
+        dropAllConns()
+        stopListening()
     }
 }

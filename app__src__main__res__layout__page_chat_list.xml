@@ -89,104 +89,33 @@
             android:textStyle="bold" />
 
         <TextView
+            android:id="@+id/tvListenState"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="Ketuk untuk menyalin. Berikan IP ini ke teman jika kamu jadi Host."
+            android:text="Menyiapkan penerimaan chat..."
             android:textColor="#8FB3A1"
             android:textSize="11sp" />
     </LinearLayout>
 
-    <LinearLayout
-        android:id="@+id/rowRoom"
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/rvChats"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:background="?attr/selectableItemBackground"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingStart="16dp"
-        android:paddingTop="12dp"
-        android:paddingEnd="16dp"
-        android:paddingBottom="12dp"
-        android:visibility="gone">
-
-        <ImageView
-            android:layout_width="50dp"
-            android:layout_height="50dp"
-            android:background="@drawable/bg_avatar"
-            android:contentDescription="Room"
-            android:padding="12dp"
-            android:src="@drawable/ic_group"
-            android:tint="#E8FFF3" />
-
-        <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/tvRoomTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="Room"
-                android:textColor="#F1F8F4"
-                android:textSize="16sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/tvRoomPreview"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="-"
-                android:textColor="#8FB3A1"
-                android:textSize="13sp" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="end"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/tvRoomTime"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text=""
-                android:textColor="#8FB3A1"
-                android:textSize="12sp" />
-
-            <TextView
-                android:id="@+id/tvRoomBadge"
-                android:layout_width="22dp"
-                android:layout_height="22dp"
-                android:layout_marginTop="4dp"
-                android:background="@drawable/bg_badge"
-                android:gravity="center"
-                android:text="0"
-                android:textColor="#04140E"
-                android:textSize="11sp"
-                android:textStyle="bold"
-                android:visibility="invisible" />
-        </LinearLayout>
-    </LinearLayout>
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="8dp"
+        android:visibility="gone" />
 
     <TextView
         android:id="@+id/tvListEmpty"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:padding="28dp"
-        android:text="Belum ada room.\n\nTekan + di kanan atas untuk Buat Room (Host) atau Gabung Room. Teman yang pernah terhubung ada di tab Kontak."
+        android:text="Belum ada chat.\n\nTeman tinggal memasukkan IP kamu untuk mulai chat, lalu chat terbuka otomatis di sini. Atau tekan + untuk mulai chat dengan IP teman. Setiap teman punya chat sendiri."
         android:textColor="#8FB3A1"
         android:textSize="13sp" />
 </LinearLayout>

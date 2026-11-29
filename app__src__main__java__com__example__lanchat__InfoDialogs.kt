@@ -54,25 +54,28 @@ object Info {
         "LAN Chat v${versionName(ctx)}\n\n" +
             "Aplikasi chat lokal antar HP lewat Wi-Fi atau hotspot yang sama, tanpa kuota internet.\n\n" +
             "Cara kerja:\n" +
-            "• Satu HP menjadi Host (Buat Room), HP lain bergabung dengan IP Host.\n" +
-            "• Host meneruskan pesan ke semua teman, jadi bisa chat bersama.\n" +
-            "• IP Host yang pernah dipakai tersimpan di tab Kontak.\n" +
+            "• Begitu aplikasi dibuka, HP ini otomatis siap menerima chat.\n" +
+            "• Teman cukup Gabung ke IP HP ini, dan chat terbuka otomatis di kedua HP.\n" +
+            "• Setiap teman punya chat pribadi sendiri, seperti WhatsApp. Chat satu orang tidak terlihat oleh yang lain.\n" +
+            "• IP teman yang pernah terhubung tersimpan di tab Kontak.\n" +
             "• Semua HP harus berada di jaringan yang sama."
     )
 
     fun showHelp(ctx: Context) = showText(
         ctx, "Bantuan",
         "Cara memulai chat:\n" +
-            "1. HP pertama: tab Chet, tekan + lalu Buat Room (Host). Catat IP yang tampil.\n" +
-            "2. HP kedua: tekan + lalu Gabung Room, isi IP Host (atau pilih dari tab Kontak).\n" +
-            "3. Setelah Online, ketik pesan di bawah.\n\n" +
+            "1. Buka aplikasi di kedua HP. Tidak perlu menekan tombol Host.\n" +
+            "2. Lihat IP HP teman di tab Chet (kartu IP HP ini).\n" +
+            "3. Di HP kamu, tekan + lalu isi IP teman (atau pilih dari tab Kontak) dan tekan Gabung.\n" +
+            "4. Chat langsung terbuka di kedua HP.\n\n" +
             "Kalau gagal tersambung:\n" +
             "• Pastikan kedua HP di Wi-Fi yang sama. Tiga angka pertama IP biasanya sama.\n" +
-            "• Host harus menekan Buat Room lebih dulu.\n" +
+            "• Aplikasi harus terbuka di HP teman. Aplikasi yang ditutup tidak bisa menerima chat.\n" +
             "• Jangan Gabung ke IP HP sendiri.\n" +
             "• Pasang APK versi yang sama di semua HP.\n" +
             "• Beberapa Wi-Fi memblokir komunikasi antar-HP. Coba hotspot dari salah satu HP.\n" +
-            "• Tab Kontak: Online berarti HP itu sedang jadi Host."
+            "• Bisa chat dengan beberapa teman sekaligus. Ketuk chat di daftar untuk berpindah.\n" +
+            "• Tab Kontak: Online berarti aplikasinya sedang terbuka di HP itu."
     )
 
     fun showVersion(ctx: Context) = showText(
