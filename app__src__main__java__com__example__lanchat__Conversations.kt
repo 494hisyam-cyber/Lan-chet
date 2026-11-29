@@ -7,15 +7,42 @@ import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import java.io.PrintWriter
 import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import javax.crypto.SecretKey
 
-/** Satu sambungan TCP ke satu teman. */
-class Conn(val socket: Socket, val writer: PrintWriter)
+// Pesan kontrol (tidak pernah ditampilkan sebagai chat)
+internal const val HELLO = "\u0001HELLO"
+internal const val WELCOME = "\u0001WELCOME"
+internal const val PING = "\u0001PING"
+internal const val PONG = "\u0001PONG"
+
+internal fun closeQuietly(s: Socket) {
+    try { s.close() } catch (e: Exception) { }
+}
+
+internal fun nowHm(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+/** Satu sambungan ke satu teman, sudah dengan kunci sesi terenkripsi. */
+class Conn(val socket: Socket, val writer: PrintWriter, val key: SecretKey, val code: String)
 
 /**
- * Satu chat pribadi dengan satu teman (identitasnya IP).
- * Pesan hanya dikirim ke teman ini, jadi chat lain tidak ikut terlihat.
+ * Satu pesan.
+ * status (hanya untuk pesan saya): 0 menunggu, 1 terkirim, 2 diterima teman, 3 sudah dibaca.
+ * readSent (hanya pesan masuk): sudah saya beri tahu bahwa sudah dibaca.
  */
+data class ChatMessage(
+    val id: String,
+    val sender: String,
+    val text: String,
+    val time: String,
+    val isMine: Boolean,
+    var status: Int = 0,
+    var readSent: Boolean = false
+)
+
+/** Satu chat pribadi dengan satu teman, dikenali dari IP-nya. */
 class Conversation(val ip: String, var name: String) {
     val messages = mutableListOf<ChatMessage>()
 
@@ -24,9 +51,6 @@ class Conversation(val ip: String, var name: String) {
 
     @Volatile
     var connecting = false
-
-    // Pesan yang belum terkirim (teman sedang offline). Dikirim otomatis saat tersambung lagi.
-    val outbox = ArrayDeque<ChatMessage>()
 
     var unread = 0
     var lastPreview = ""
