@@ -18,11 +18,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Hanya memakai jaringan lokal, tanpa kuota.
  */
 object Discovery {
-    private const val PROBE_CONNECT_MS = 400
-    private const val PROBE_READ_MS = 700
-    private const val THREADS = 48
-    private const val BLOCK_SPREAD = 3          // blok IP ketiga +/- 3 dari yang dikenal
-    private const val MIN_GAP_MS = 20_000L
+    private const val PROBE_CONNECT_MS = 250
+    private const val PROBE_READ_MS = 600
+    private const val THREADS = 16
+    private const val BLOCK_SPREAD = 0          // blok IP ketiga +/- 3 dari yang dikenal
+    private const val MIN_GAP_MS = 5_000L
 
     private val main = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)

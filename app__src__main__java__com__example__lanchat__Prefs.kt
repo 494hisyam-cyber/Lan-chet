@@ -80,7 +80,8 @@ object Prefs {
         val list = getHosts(c)
         val old = list.firstOrNull { it.ip == oldIp }
         val keepName = name.replace(Regex("\\s+"), " ").trim()
-        val finalName = old?.name?.takeIf { it.isNotBlank() } ?: keepName
+        val tgt = list.firstOrNull { it.ip == newIp }
+        val finalName = tgt?.name?.takeIf { it.isNotBlank() } ?: old?.name?.takeIf { it.isNotBlank() } ?: keepName
         val finalId = if (deviceId.isNotEmpty()) deviceId else (old?.deviceId ?: "")
         list.removeAll { it.ip == oldIp || it.ip == newIp }
         list.add(0, SavedHost(newIp, finalName, finalId))

@@ -675,19 +675,20 @@ class MainActivity : AppCompatActivity() {
         val title = if (h.name.isNotBlank()) "${h.name} (${h.ip})" else h.ip
         MaterialAlertDialogBuilder(this)
             .setTitle(title)
-            .setItems(arrayOf("Mulai chat", "Ubah nama", "Salin IP", "Hapus kontak")) { _, i ->
+            .setItems(arrayOf("Mulai chat", "Ubah nama", "Cari IP baru", "Salin IP", "Hapus kontak")) { _, i ->
                 when (i) {
                     0 -> ensureName {
                         ChatEngine.startChat(h.ip)
                         openChat(h.ip)
                     }
                     1 -> showEditContactName(h)
-                    2 -> {
+                    2 -> findContactNewIp()
+                    3 -> {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("IP", h.ip))
                         toast("IP ${h.ip} disalin")
                     }
-                    3 -> MaterialAlertDialogBuilder(this)
+                    4 -> MaterialAlertDialogBuilder(this)
                         .setTitle("Hapus kontak?")
                         .setMessage(title)
                         .setPositiveButton("Hapus") { _, _ ->
@@ -760,12 +761,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Cek apakah tiap kontak sedang terpasang dan terbuka aplikasinya (butuh jawaban asli). */
-    private fun checkContacts(allowScan: Boolean = true) {
+    private fun checkContacts() {
         val hosts = Prefs.getHosts(this)
-        if (hosts.isEmpty()) return
-        val pending = java.util.concurrent.atomic.AtomicInteger(hosts.size)
-        val anyOffline = java.util.concurrent.atomic.AtomicBoolean(false)
         for (h in hosts) {
+            if (ChatEngine.convs[h.ip]?.conn != null) {
+                // Sedang tersambung: pasti online
+                contactsAdapter.setStatus(h.ip, ContactsAdapter.ST_ONLINE)
+                continue
+            }
             contactsAdapter.setStatus(h.ip, ContactsAdapter.ST_CHECKING)
             thread(start = true) {
                 var st = ContactsAdapter.ST_OFFLINE
@@ -777,36 +780,34 @@ class MainActivity : AppCompatActivity() {
                         name = f.name
                         id = f.id
                         // IP ini sekarang dipakai HP lain: bukan teman ini
-                        val sameDevice = h.deviceId.isBlank() || id.isBlank() || h.deviceId == id
-                        if (sameDevice) st = ContactsAdapter.ST_ONLINE
+                        if (h.deviceId.isBlank() || id.isBlank() || h.deviceId == id) st = ContactsAdapter.ST_ONLINE
                     }
                 } catch (e: Exception) {
                     // tidak terjangkau
                 }
-                if (st != ContactsAdapter.ST_ONLINE) anyOffline.set(true)
-                val last = pending.decrementAndGet() == 0
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
-                    if (st == ContactsAdapter.ST_ONLINE) {
-                        // Simpan nama dan Device ID supaya IP baru bisa dilacak nanti
-                        if ((name.isNotBlank() && h.name.isBlank()) || (id.isNotBlank() && h.deviceId.isBlank())) {
-                            Prefs.addHost(this, h.ip, name, id)
-                            ChatEngine.convs[h.ip]?.let { c -> if (id.isNotBlank()) c.deviceId = id }
-                            refreshContacts()
-                        }
+                    if (st == ContactsAdapter.ST_ONLINE &&
+                        ((name.isNotBlank() && h.name.isBlank()) || (id.isNotBlank() && h.deviceId.isBlank()))
+                    ) {
+                        Prefs.addHost(this, h.ip, name, id)
+                        ChatEngine.convs[h.ip]?.let { c -> if (id.isNotBlank()) c.deviceId = id }
+                        refreshContacts()
                     }
                     contactsAdapter.setStatus(h.ip, st)
-                    if (last && allowScan && anyOffline.get()) {
-                        // Ada yang offline: mungkin IP-nya berganti. Cari di jaringan lalu cek lagi.
-                        toast("Mencari teman yang IP-nya berganti…")
-                        Discovery.requestScan(force = true) {
-                            if (!isDestroyed) {
-                                refreshContacts()
-                                checkContacts(allowScan = false)
-                            }
-                        }
-                    }
                 }
+            }
+        }
+    }
+
+    /** Cari IP baru satu kontak di jaringan (hanya saat diminta, supaya jaringan tidak terbebani). */
+    private fun findContactNewIp() {
+        toast("Mencari teman di jaringan… bisa 10-30 detik")
+        Discovery.requestScan(force = true) {
+            if (!isDestroyed) {
+                refreshContacts()
+                checkContacts()
+                toast("Pencarian selesai")
             }
         }
     }

@@ -6,7 +6,6 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.LinkProperties
 import android.net.Network
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -21,10 +20,6 @@ class ChatService : Service() {
     private var cm: ConnectivityManager? = null
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            ChatEngine.onNetworkChanged()
-        }
-
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             ChatEngine.onNetworkChanged()
         }
     }

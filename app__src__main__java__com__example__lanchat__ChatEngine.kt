@@ -322,10 +322,10 @@ object ChatEngine {
                 if (parts.size < 3 || parts[0] != HELLO) throw IllegalStateException("bukan LAN Chat")
 
                 val peerName = parts[1]
-                val peerId = parts.getOrElse(3) { "" }
+                val peerId = ""
                 val peerPub = Crypto.decodePub(parts[2])
                 val kp = Crypto.newKeyPair()
-                w.println("$WELCOME|${myName()}|${Crypto.encodePub(kp.public)}|${deviceId()}")
+                w.println("$WELCOME|${myName()}|${Crypto.encodePub(kp.public)}")
                 client.soTimeout = 0
 
                 val ip = client.inetAddress.hostAddress ?: throw IllegalStateException("ip")
@@ -343,6 +343,12 @@ object ChatEngine {
     }
 
     private fun acceptIncoming(ip: String, peerName: String, peerId: String, conn: Conn) {
+        // IP yang diklaim sudah dipakai teman lain yang ID-nya beda: jangan ditimpa
+        val taken = convs[ip]
+        if (taken != null && taken.deviceId.isNotBlank() && peerId.isNotBlank() && taken.deviceId != peerId) {
+            closeQuietly(conn.socket)
+            return
+        }
         reconcile(ip, peerName, peerId)
         val c = convs.getOrPut(ip) { Conversation(ip, peerName.ifBlank { savedName(ip) }) }
         if (peerName.isNotBlank()) c.name = peerName
@@ -350,6 +356,7 @@ object ChatEngine {
         Prefs.addHost(app, ip, c.name, peerId)
         attach(c, conn)
         addSystem(c, "${c.name} terhubung. Kode verifikasi: ${conn.code}")
+        sendWho(conn)
         onNewChat?.invoke(ip)
     }
 
@@ -436,8 +443,13 @@ object ChatEngine {
                         val text = o.getString("text")
                         main.post { onRemoteMsg(ip, conn, id, name, text) }
                     }
-                    "ack" -> main.post { setStatus(ip, id, 2) }
-                    "read" -> main.post { setStatus(ip, id, 3) }
+                    "ack" -> main.post { setStatus(ip, conn, id, 2) }
+                    "read" -> main.post { setStatus(ip, conn, id, 3) }
+                    "who" -> {
+                        val dev = o.optString("dev")
+                        val rip = o.optString("ip")
+                        main.post { onPeerWho(conn, dev, rip) }
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -445,20 +457,24 @@ object ChatEngine {
         } finally {
             closeQuietly(conn.socket)
             main.post {
-                val c = convs[ip]
-                if (c != null) dropConn(c, conn, "Terputus dari ${c.name.ifBlank { ip }}.")
+                val c = convOf(conn, ip)
+                if (c != null) dropConn(c, conn, "Terputus dari ${c.name.ifBlank { c.ip }}.")
             }
         }
     }
 
+    /** Chat yang memegang sambungan ini (IP chat bisa berpindah setelah teman dikenali lewat Device ID). */
+    private fun convOf(conn: Conn, fallbackIp: String): Conversation? =
+        convs.values.firstOrNull { it.conn === conn } ?: convs[fallbackIp]
+
     private fun onRemoteMsg(ip: String, conn: Conn, id: String, name: String, text: String) {
-        val c = convs[ip] ?: return
+        val c = convOf(conn, ip) ?: return
         // Terima dulu (ack), walaupun pesan ini ternyata duplikat dari pengiriman ulang
         sendControl(conn, JSONObject().put("t", "ack").put("id", id))
         if (c.messages.any { it.id == id }) return
 
         val m = appendMessage(c, ChatMessage(id, name, text, nowHm(), false))
-        if (uiVisible && openIp == ip) {
+        if (uiVisible && openIp == c.ip) {
             m.readSent = true
             sendControl(conn, JSONObject().put("t", "read").put("id", id))
         } else {
@@ -468,8 +484,8 @@ object ChatEngine {
         changed()
     }
 
-    private fun setStatus(ip: String, id: String, status: Int) {
-        val c = convs[ip] ?: return
+    private fun setStatus(ip: String, conn: Conn, id: String, status: Int) {
+        val c = convOf(conn, ip) ?: return
         val m = c.messages.firstOrNull { it.id == id && it.isMine } ?: return
         if (m.status < status) m.status = status
         changed()
@@ -509,28 +525,16 @@ object ChatEngine {
             try {
                 val s = dial(c.ip, me)
                 main.post {
-                    if (c.deviceId.isNotBlank() && s.peerId.isNotBlank() && c.deviceId != s.peerId) {
-                        // IP ini sekarang dipakai HP lain: bukan teman yang dicari
-                        closeQuietly(s.conn.socket)
-                        c.connecting = false
-                        reconcile(c.ip, s.peerName, s.peerId)
-                        if (hasUndelivered(c)) scheduleRetry(c)
-                        Discovery.requestScan(force = true)
-                        changed()
-                        return@post
-                    }
                     if (s.peerName.isNotBlank()) c.name = s.peerName
-                    if (s.peerId.isNotBlank()) c.deviceId = s.peerId
-                    Prefs.addHost(app, c.ip, s.peerName, s.peerId)
+                    Prefs.addHost(app, c.ip, s.peerName)
                     attach(c, s.conn)
                     addSystem(c, "Terhubung dengan ${c.name}. Kode verifikasi: ${s.conn.code}")
+                    sendWho(s.conn)
                 }
                 readLoop(c.ip, s.conn, s.reader)
             } catch (e: Exception) {
                 main.post {
                     c.connecting = false
-                    // IP teman mungkin sudah berganti: cari ulang di jaringan
-                    Discovery.requestScan()
                     if (hasUndelivered(c)) {
                         scheduleRetry(c)
                     } else {
@@ -552,7 +556,7 @@ object ChatEngine {
             val w = PrintWriter(socket.getOutputStream(), true)
             val r = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             socket.soTimeout = 4000
-            w.println("$HELLO|$me|${Crypto.encodePub(kp.public)}|${deviceId()}")
+            w.println("$HELLO|$me|${Crypto.encodePub(kp.public)}")
             val reply = try {
                 r.readLine()
             } catch (e: SocketTimeoutException) {
@@ -565,7 +569,7 @@ object ChatEngine {
             val peerPub = Crypto.decodePub(parts[2])
             socket.soTimeout = 0
             val conn = Conn(socket, w, Crypto.sessionKey(kp, peerPub), Crypto.verifyCode(kp.public, peerPub))
-            return Session(conn, parts[1], parts.getOrElse(3) { "" }, r)
+            return Session(conn, parts[1], "", r)
         } catch (e: Exception) {
             closeQuietly(socket)
             throw e
@@ -591,6 +595,7 @@ object ChatEngine {
         val other = convs[newIp]
         if (other != null) {
             if (other.deviceId.isNotBlank() && other.deviceId != c.deviceId) return false
+            if (other.name.isNotBlank()) c.name = other.name
             c.messages.addAll(other.messages)
             c.unread += other.unread
             if (other.conn != null && c.conn == null) c.conn = other.conn
@@ -662,11 +667,43 @@ object ChatEngine {
                 for (c in convs.values.toList()) {
                     if (c.conn == null && hasUndelivered(c)) connectNow(c)
                 }
-                Discovery.requestScan(force = true)
             }
             netJob = job
             main.postDelayed(job, 3000)
         }
+    }
+
+    // ---------- Device ID lewat pesan terenkripsi (kompatibel dengan versi lama) ----------
+    private fun sendWho(conn: Conn) {
+        sendControl(
+            conn,
+            JSONObject().put("t", "who").put("id", "who-" + UUID.randomUUID())
+                .put("dev", deviceId()).put("ip", localIp() ?: "")
+        )
+    }
+
+    private val ipRegex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+
+    /** Teman memperkenalkan diri: simpan Device ID-nya dan pakai IP aslinya (bukan IP router/NAT). */
+    private fun onPeerWho(conn: Conn, dev: String, reportedIp: String) {
+        val c = convs.values.firstOrNull { it.conn === conn } ?: return
+        if (dev.isBlank()) return
+        if (c.deviceId.isNotBlank() && c.deviceId != dev) {
+            // IP ini sekarang dipakai HP lain, bukan teman yang tersimpan
+            addSystem(c, "HP di alamat ${c.ip} bukan ${c.name.ifBlank { "teman ini" }} lagi. Sambungan ditutup.")
+            thread(start = true) { closeQuietly(conn.socket) }
+            changed()
+            return
+        }
+        c.deviceId = dev
+        val target = if (ipRegex.matches(reportedIp) && reportedIp != c.ip) reportedIp else c.ip
+        val oldIp = c.ip
+        if (target != oldIp && rekey(c, target)) {
+            Prefs.moveHost(app, oldIp, target, c.name, dev)
+        } else {
+            Prefs.addHost(app, c.ip, c.name, dev)
+        }
+        changed()
     }
 
     // ---------- Aksi dari UI ----------
