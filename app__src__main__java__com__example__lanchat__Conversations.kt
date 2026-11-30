@@ -43,7 +43,9 @@ data class ChatMessage(
 )
 
 /** Satu chat pribadi dengan satu teman, dikenali dari IP-nya. */
-class Conversation(val ip: String, var name: String) {
+class Conversation(var ip: String, var name: String) {
+    /** ID permanen teman (kosong bila belum pernah terhubung dengan versi baru). */
+    var deviceId = ""
     val messages = mutableListOf<ChatMessage>()
 
     @Volatile

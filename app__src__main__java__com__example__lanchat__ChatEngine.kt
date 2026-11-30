@@ -78,6 +78,10 @@ object ChatEngine {
 
     fun isServing(): Boolean = serverSocket != null
 
+    internal fun appCtx(): Context = app
+
+    fun deviceId(): String = Prefs.getDeviceId(app)
+
     private fun changed() {
         onChanged?.invoke()
         main.removeCallbacks(saveRunnable)
@@ -171,6 +175,7 @@ object ChatEngine {
                     JSONObject()
                         .put("ip", c.ip)
                         .put("name", c.name)
+                        .put("deviceId", c.deviceId)
                         .put("unread", c.unread)
                         .put("lastActive", c.lastActive)
                         .put("lastPreview", c.lastPreview)
@@ -196,6 +201,7 @@ object ChatEngine {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val c = Conversation(o.getString("ip"), o.optString("name"))
+                c.deviceId = o.optString("deviceId")
                 c.unread = o.optInt("unread")
                 c.lastActive = o.optLong("lastActive")
                 c.lastPreview = o.optString("lastPreview")
@@ -294,7 +300,7 @@ object ChatEngine {
         }
     }
 
-    private class Session(val conn: Conn, val peerName: String, val reader: BufferedReader)
+    private class Session(val conn: Conn, val peerName: String, val peerId: String, val reader: BufferedReader)
 
     /** Teman menyambung ke HP ini: jabat tangan, kunci sesi, lalu baca pesannya. */
     private fun handleIncoming(client: Socket) {
@@ -308,17 +314,18 @@ object ChatEngine {
                 val first = r.readLine() ?: throw IllegalStateException("kosong")
                 // Cek status dari tab Kontak: jawab tanpa membuat chat
                 if (first == PING) {
-                    w.println("$PONG|${myName()}")
+                    w.println("$PONG|${myName()}|${deviceId()}")
                     closeQuietly(client)
                     return@thread
                 }
                 val parts = first.split("|")
-                if (parts.size != 3 || parts[0] != HELLO) throw IllegalStateException("bukan LAN Chat")
+                if (parts.size < 3 || parts[0] != HELLO) throw IllegalStateException("bukan LAN Chat")
 
                 val peerName = parts[1]
+                val peerId = parts.getOrElse(3) { "" }
                 val peerPub = Crypto.decodePub(parts[2])
                 val kp = Crypto.newKeyPair()
-                w.println("$WELCOME|${myName()}|${Crypto.encodePub(kp.public)}")
+                w.println("$WELCOME|${myName()}|${Crypto.encodePub(kp.public)}|${deviceId()}")
                 client.soTimeout = 0
 
                 val ip = client.inetAddress.hostAddress ?: throw IllegalStateException("ip")
@@ -327,7 +334,7 @@ object ChatEngine {
                     Crypto.sessionKey(kp, peerPub),
                     Crypto.verifyCode(kp.public, peerPub)
                 )
-                main.post { acceptIncoming(ip, peerName, conn) }
+                main.post { acceptIncoming(ip, peerName, peerId, conn) }
                 readLoop(ip, conn, r)
             } catch (e: Exception) {
                 closeQuietly(client)
@@ -335,10 +342,12 @@ object ChatEngine {
         }
     }
 
-    private fun acceptIncoming(ip: String, peerName: String, conn: Conn) {
+    private fun acceptIncoming(ip: String, peerName: String, peerId: String, conn: Conn) {
+        reconcile(ip, peerName, peerId)
         val c = convs.getOrPut(ip) { Conversation(ip, peerName.ifBlank { savedName(ip) }) }
         if (peerName.isNotBlank()) c.name = peerName
-        Prefs.addHost(app, ip, c.name)
+        if (peerId.isNotBlank()) c.deviceId = peerId
+        Prefs.addHost(app, ip, c.name, peerId)
         attach(c, conn)
         addSystem(c, "${c.name} terhubung. Kode verifikasi: ${conn.code}")
         onNewChat?.invoke(ip)
@@ -500,8 +509,19 @@ object ChatEngine {
             try {
                 val s = dial(c.ip, me)
                 main.post {
+                    if (c.deviceId.isNotBlank() && s.peerId.isNotBlank() && c.deviceId != s.peerId) {
+                        // IP ini sekarang dipakai HP lain: bukan teman yang dicari
+                        closeQuietly(s.conn.socket)
+                        c.connecting = false
+                        reconcile(c.ip, s.peerName, s.peerId)
+                        if (hasUndelivered(c)) scheduleRetry(c)
+                        Discovery.requestScan(force = true)
+                        changed()
+                        return@post
+                    }
                     if (s.peerName.isNotBlank()) c.name = s.peerName
-                    Prefs.addHost(app, c.ip, s.peerName)
+                    if (s.peerId.isNotBlank()) c.deviceId = s.peerId
+                    Prefs.addHost(app, c.ip, s.peerName, s.peerId)
                     attach(c, s.conn)
                     addSystem(c, "Terhubung dengan ${c.name}. Kode verifikasi: ${s.conn.code}")
                 }
@@ -509,6 +529,8 @@ object ChatEngine {
             } catch (e: Exception) {
                 main.post {
                     c.connecting = false
+                    // IP teman mungkin sudah berganti: cari ulang di jaringan
+                    Discovery.requestScan()
                     if (hasUndelivered(c)) {
                         scheduleRetry(c)
                     } else {
@@ -530,20 +552,20 @@ object ChatEngine {
             val w = PrintWriter(socket.getOutputStream(), true)
             val r = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             socket.soTimeout = 4000
-            w.println("$HELLO|$me|${Crypto.encodePub(kp.public)}")
+            w.println("$HELLO|$me|${Crypto.encodePub(kp.public)}|${deviceId()}")
             val reply = try {
                 r.readLine()
             } catch (e: SocketTimeoutException) {
                 null
             } ?: throw IllegalStateException("tidak menjawab")
             val parts = reply.split("|")
-            if (parts.size != 3 || parts[0] != WELCOME) {
+            if (parts.size < 3 || parts[0] != WELCOME) {
                 throw IllegalStateException("aplikasi di $ip tidak menjawab")
             }
             val peerPub = Crypto.decodePub(parts[2])
             socket.soTimeout = 0
             val conn = Conn(socket, w, Crypto.sessionKey(kp, peerPub), Crypto.verifyCode(kp.public, peerPub))
-            return Session(conn, parts[1], r)
+            return Session(conn, parts[1], parts.getOrElse(3) { "" }, r)
         } catch (e: Exception) {
             closeQuietly(socket)
             throw e
@@ -559,6 +581,92 @@ object ChatEngine {
         }
         retryJobs[c.ip] = job
         main.postDelayed(job, RETRY_MS)
+    }
+
+    // ---------- Device ID: teman pindah IP ----------
+    /** Pindahkan chat ke IP baru. Gagal (false) bila IP itu sudah dipakai teman lain yang ID-nya beda. */
+    private fun rekey(c: Conversation, newIp: String): Boolean {
+        val oldIp = c.ip
+        if (oldIp == newIp) return true
+        val other = convs[newIp]
+        if (other != null) {
+            if (other.deviceId.isNotBlank() && other.deviceId != c.deviceId) return false
+            c.messages.addAll(other.messages)
+            c.unread += other.unread
+            if (other.conn != null && c.conn == null) c.conn = other.conn
+            if (other.lastActive > c.lastActive) {
+                c.lastActive = other.lastActive
+                c.lastPreview = other.lastPreview
+                c.lastTime = other.lastTime
+            }
+            convs.remove(newIp)
+        }
+        convs.remove(oldIp)
+        retryJobs.remove(oldIp)?.let { main.removeCallbacks(it) }
+        c.ip = newIp
+        convs[newIp] = c
+        if (openIp == oldIp) openIp = newIp
+        return true
+    }
+
+    /** Teman dengan ID ini sudah kami kenal di IP lain: pindahkan kontak dan chat-nya ke IP baru. */
+    private fun reconcile(ip: String, name: String, id: String) {
+        if (id.isBlank()) return
+        val savedOther = Prefs.getHosts(app).firstOrNull { it.deviceId == id && it.ip != ip }
+        val convOther = convs.values.firstOrNull { it.deviceId == id && it.ip != ip }
+        val oldIp = convOther?.ip ?: savedOther?.ip ?: return
+        if (convOther != null) {
+            convOther.deviceId = id
+            if (!rekey(convOther, ip)) return
+        }
+        Prefs.moveHost(app, oldIp, ip, name, id)
+    }
+
+    /** Hasil pencarian jaringan: HP dengan ID ini ditemukan di IP ini. Dipanggil di main thread. */
+    fun onDiscovered(ip: String, name: String, id: String) {
+        if (id.isBlank() || id == deviceId()) return
+        val hosts = Prefs.getHosts(app)
+        val byId = hosts.firstOrNull { it.deviceId == id }
+        if (byId != null) {
+            if (byId.ip != ip) adoptIp(byId.ip, ip, name, id)
+            return
+        }
+        // Kontak lama (dibuat sebelum ada Device ID): cocokkan lewat nama bila hanya ada satu yang cocok
+        val legacy = hosts.filter { it.deviceId.isBlank() && it.name.equals(name, ignoreCase = true) }
+        if (legacy.size == 1) adoptIp(legacy[0].ip, ip, name, id)
+    }
+
+    private fun adoptIp(oldIp: String, newIp: String, name: String, id: String) {
+        val c = convs[oldIp]
+        if (c != null) {
+            c.deviceId = id
+            if (!rekey(c, newIp)) return
+        }
+        Prefs.moveHost(app, oldIp, newIp, name, id)
+        val moved = convs[newIp]
+        if (moved != null) {
+            if (oldIp != newIp) addSystem(moved, "${moved.name.ifBlank { newIp }} ditemukan di alamat baru: $newIp")
+            if (moved.conn == null && hasUndelivered(moved)) connectNow(moved)
+        }
+        changed()
+    }
+
+    private var netJob: Runnable? = null
+
+    /** Jaringan HP ini berubah (pindah pemancar, WiFi hidup lagi, dll). Dipanggil dari thread mana saja. */
+    fun onNetworkChanged() {
+        main.post {
+            netJob?.let { main.removeCallbacks(it) }
+            val job = Runnable {
+                netJob = null
+                for (c in convs.values.toList()) {
+                    if (c.conn == null && hasUndelivered(c)) connectNow(c)
+                }
+                Discovery.requestScan(force = true)
+            }
+            netJob = job
+            main.postDelayed(job, 3000)
+        }
     }
 
     // ---------- Aksi dari UI ----------

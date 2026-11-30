@@ -760,38 +760,52 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Cek apakah tiap kontak sedang terpasang dan terbuka aplikasinya (butuh jawaban asli). */
-    private fun checkContacts() {
+    private fun checkContacts(allowScan: Boolean = true) {
         val hosts = Prefs.getHosts(this)
+        if (hosts.isEmpty()) return
+        val pending = java.util.concurrent.atomic.AtomicInteger(hosts.size)
+        val anyOffline = java.util.concurrent.atomic.AtomicBoolean(false)
         for (h in hosts) {
             contactsAdapter.setStatus(h.ip, ContactsAdapter.ST_CHECKING)
             thread(start = true) {
                 var st = ContactsAdapter.ST_OFFLINE
                 var name = ""
+                var id = ""
                 try {
-                    val s = Socket()
-                    s.connect(InetSocketAddress(h.ip, port), 1500)
-                    s.soTimeout = 1500
-                    val w = PrintWriter(s.getOutputStream(), true)
-                    w.println(PING)
-                    val r = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-                    val reply = r.readLine()
-                    if (reply != null && reply.startsWith(PONG)) {
-                        st = ContactsAdapter.ST_ONLINE
-                        name = reply.substringAfter('|', "")
+                    val f = Discovery.probe(h.ip, 1500, 1500)
+                    if (f != null) {
+                        name = f.name
+                        id = f.id
+                        // IP ini sekarang dipakai HP lain: bukan teman ini
+                        val sameDevice = h.deviceId.isBlank() || id.isBlank() || h.deviceId == id
+                        if (sameDevice) st = ContactsAdapter.ST_ONLINE
                     }
-                    closeQuietly(s)
-                } catch (e: SocketTimeoutException) {
-                    // tidak terjangkau
                 } catch (e: Exception) {
                     // tidak terjangkau
                 }
+                if (st != ContactsAdapter.ST_ONLINE) anyOffline.set(true)
+                val last = pending.decrementAndGet() == 0
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
-                    if (name.isNotBlank() && h.name.isBlank()) {
-                        Prefs.addHost(this, h.ip, name)
-                        refreshContacts()
+                    if (st == ContactsAdapter.ST_ONLINE) {
+                        // Simpan nama dan Device ID supaya IP baru bisa dilacak nanti
+                        if ((name.isNotBlank() && h.name.isBlank()) || (id.isNotBlank() && h.deviceId.isBlank())) {
+                            Prefs.addHost(this, h.ip, name, id)
+                            ChatEngine.convs[h.ip]?.let { c -> if (id.isNotBlank()) c.deviceId = id }
+                            refreshContacts()
+                        }
                     }
                     contactsAdapter.setStatus(h.ip, st)
+                    if (last && allowScan && anyOffline.get()) {
+                        // Ada yang offline: mungkin IP-nya berganti. Cari di jaringan lalu cek lagi.
+                        toast("Mencari teman yang IP-nya berganti…")
+                        Discovery.requestScan(force = true) {
+                            if (!isDestroyed) {
+                                refreshContacts()
+                                checkContacts(allowScan = false)
+                            }
+                        }
+                    }
                 }
             }
         }
